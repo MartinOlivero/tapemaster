@@ -1,0 +1,27 @@
+{
+  "name": "tapemaster",
+  "version": "0.1.0",
+  "description": "Master the audio of any video or audio file to podcast-grade sound — fully local and free, no cloud, no quota. Neural denoise (DeepFilterNet) + presence EQ + loudness normalization to the YouTube standard (-14 LUFS). Detects and offers to install its dependencies across macOS, Linux, and Windows.",
+  "author": {
+    "name": "Martín Olivero / IamAutom",
+    "url": "https://iamautom.com"
+  },
+  "homepage": "https://github.com/MartinOlivero/tapemaster",
+  "repository": "https://github.com/MartinOlivero/tapemaster",
+  "license": "MIT",
+  "keywords": [
+    "claude-code",
+    "claude-code-plugin",
+    "claude-skills",
+    "audio",
+    "audio-mastering",
+    "podcast",
+    "loudness",
+    "ffmpeg",
+    "deepfilternet",
+    "noise-reduction",
+    "youtube",
+    "video",
+    "content-creation"
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "name": "tapemaster",
+  "owner": {
+    "name": "Martín Olivero / IamAutom",
+    "url": "https://iamautom.com"
+  },
+  "metadata": {
+    "description": "Local, free, podcast-grade audio mastering for videos and audio files."
+  },
+  "plugins": [
+    {
+      "name": "tapemaster",
+      "source": "./",
+      "description": "Master the audio of any video or audio file to podcast-grade sound — local, free, cross-platform. Neural denoise + presence EQ + loudness to -14 LUFS."
+    }
+  ]
+}
