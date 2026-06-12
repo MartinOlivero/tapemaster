@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+*_master.mp4
+*_master.wav
+*_master.mp3
+.DS_Store
+.venv/
