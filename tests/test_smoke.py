@@ -30,3 +30,27 @@ def test_master_audio_hits_target(noisy_wav, tmp_path):
     assert result == out and out.exists()
     lufs = master_audio.measure_lufs(out)
     assert lufs is not None and -15.5 <= lufs <= -12.5, f"loudness off target: {lufs}"
+
+
+def _make_test_video(ffmpeg, path):
+    subprocess.run(
+        [ffmpeg, "-y",
+         "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=15",
+         "-f", "lavfi", "-i", "sine=frequency=300:duration=3",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+         "-shortest", str(path)],
+        check=True, capture_output=True)
+
+
+def test_video_remux_keeps_video_and_replaces_audio(tmp_path):
+    ffmpeg = shutil.which("ffmpeg")
+    src = tmp_path / "clip.mp4"
+    _make_test_video(ffmpeg, src)
+    out = master_audio.master(src, None, target=-14.0, denoise=True)
+    assert out.name == "clip_master.mp4" and out.exists()
+    # Output must have both a video and an audio stream.
+    probe = subprocess.run(
+        [shutil.which("ffprobe"), "-v", "error", "-show_entries",
+         "stream=codec_type", "-of", "csv=p=0", str(out)],
+        capture_output=True, text=True).stdout
+    assert "video" in probe and "audio" in probe
