@@ -202,12 +202,32 @@ def main():
     ap.add_argument("input", nargs="?", help="Video or audio file to master")
     ap.add_argument("--check", action="store_true",
                     help="Report dependency status as JSON and exit")
+    ap.add_argument("--target", type=float, default=-14.0,
+                    help="Loudness target in LUFS (default -14, the YouTube standard)")
+    ap.add_argument("--no-denoise", action="store_true", help="Skip the denoise stage")
+    ap.add_argument("--output", default=None,
+                    help="Output path (default: <name>_master.<ext> next to the input)")
     args = ap.parse_args()
 
     if args.check:
         print(json.dumps(doctor(), indent=2))
         return
-    ap.error("input file required (or use --check)")
+    if not args.input:
+        ap.error("input file required (or use --check)")
+
+    out = master(
+        Path(args.input).expanduser().resolve(),
+        Path(args.output).expanduser().resolve() if args.output else None,
+        args.target,
+        not args.no_denoise,
+    )
+    lufs = measure_lufs(out)
+    used_neural = find_deepfilter() is not None and not args.no_denoise
+    denoiser = "DeepFilterNet (neural)" if used_neural else "ffmpeg afftdn (fallback)"
+    print(f"Mastered -> {out}")
+    print(f"Denoiser: {denoiser}")
+    print(f"Loudness: {lufs} LUFS (target {args.target})" if lufs is not None
+          else "Loudness: (could not measure)")
 
 
 if __name__ == "__main__":

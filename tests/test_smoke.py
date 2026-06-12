@@ -54,3 +54,14 @@ def test_video_remux_keeps_video_and_replaces_audio(tmp_path):
          "stream=codec_type", "-of", "csv=p=0", str(out)],
         capture_output=True, text=True).stdout
     assert "video" in probe and "audio" in probe
+
+
+def test_cli_masters_a_file(noisy_wav, tmp_path):
+    out = tmp_path / "cli_out.wav"
+    r = subprocess.run(
+        [sys.executable, str(ENGINE), str(noisy_wav),
+         "--output", str(out), "--target", "-14"],
+        capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert out.exists()
+    assert "LUFS" in r.stdout  # final report mentions measured loudness
