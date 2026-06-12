@@ -10,12 +10,11 @@ import argparse
 import json
 import platform
 import re
+import shlex
 import shutil
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
-
 
 # EQ chain applied AFTER denoise. Rationale per filter is documented in the README.
 EQ_CHAIN = (
@@ -29,53 +28,46 @@ EQ_CHAIN = (
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus"}
 
-
-def find_ffmpeg() -> str | None:
-    return shutil.which("ffmpeg")
-
-
-def find_ffprobe() -> str | None:
-    return shutil.which("ffprobe")
-
-
+# --- dependency finders ---
+# Thin PATH-lookup aliases for the two ffmpeg binaries.
+find_ffmpeg = lambda: shutil.which("ffmpeg")   # noqa: E731
+find_ffprobe = lambda: shutil.which("ffprobe")  # noqa: E731
 def find_deepfilter() -> str | None:
-    """DeepFilterNet binary: PATH first, then the default `uv tool install` location."""
+    """DeepFilterNet CLI: checks PATH then the default uv tool install location.
+    Returns the absolute path string, or None when the binary is not installed."""
     p = shutil.which("deepFilter")
     if p:
         return p
     candidate = Path.home() / ".local" / "bin" / "deepFilter"
     return str(candidate) if candidate.exists() else None
 
-
 def doctor() -> dict:
-    """Report OS + presence of each dependency (used by --check and the skill flow)."""
+    """Return OS + dependency paths — used by --check and the skill health flow."""
     return {
-        "os": platform.system(),          # Darwin / Linux / Windows
+        "os": platform.system(),
         "ffmpeg": find_ffmpeg(),
         "ffprobe": find_ffprobe(),
         "uv": shutil.which("uv"),
         "deepfilter": find_deepfilter(),
     }
 
-
 def run(cmd: list[str]) -> None:
-    """Run a command, raising with ffmpeg's stderr tail on failure."""
+    """Run a subprocess, raising RuntimeError with stderr tail on non-zero exit.
+    shlex.join in the message handles paths with spaces correctly."""
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
-        raise RuntimeError(f"Command failed: {' '.join(cmd)}\n{r.stderr[-1500:]}")
-
+        raise RuntimeError(f"Command failed: {shlex.join(cmd)}\n{r.stderr[-1500:]}")
 
 def measure_lufs(path: Path) -> float | None:
-    """Integrated loudness (LUFS) of a file, via ffmpeg ebur128 summary. None if unknown.
-    Uses ebur128 (not loudnorm) so there is no re-normalization pass — reads the file as-is."""
+    """Return integrated loudness (LUFS) via ebur128, or None if unmeasurable.
+    ebur128 reads the file as-is — no loudnorm re-encoding side effects."""
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         return None
-    r = subprocess.run([ffmpeg, "-i", str(path), "-af", "ebur128=peak=true",
-                        "-f", "null", "-"],
-                       capture_output=True, text=True)
+    r = subprocess.run(
+        [ffmpeg, "-i", str(path), "-af", "ebur128=peak=true", "-f", "null", "-"],
+        capture_output=True, text=True)
     for line in r.stderr.splitlines():
-        # Summary block line: "    I:         -14.0 LUFS"
         stripped = line.strip()
         if stripped.startswith("I:") and "LUFS" in stripped:
             try:
@@ -84,9 +76,8 @@ def measure_lufs(path: Path) -> float | None:
                 return None
     return None
 
-
 def is_video(path: Path, ffprobe: str | None) -> bool:
-    """True if the file has a video stream (by extension, or asking ffprobe)."""
+    """True if the file contains a video stream (by extension, or by asking ffprobe)."""
     ext = path.suffix.lower()
     if ext in VIDEO_EXTS:
         return True
@@ -100,102 +91,106 @@ def is_video(path: Path, ffprobe: str | None) -> bool:
         return "video" in r.stdout
     return False
 
+def _run_deepfilter(df: str, raw: Path, tmp: Path) -> Path | None:
+    """Run DeepFilterNet and return the new .wav it wrote, or None if ambiguous.
 
-def master(input_path: Path, output: Path | None, target: float, denoise: bool) -> Path:
-    """Master one file. Returns the output path. Video keeps its image; audio is re-encoded."""
+    Uses a before/after directory snapshot instead of a hardcoded filename glob so
+    this works regardless of DeepFilterNet version or output naming convention."""
+    before = set(tmp.iterdir())
+    run([df, str(raw), "--output-dir", str(tmp)])
+    new_wavs = [f for f in tmp.iterdir() if f not in before and f.suffix == ".wav"]
+    return new_wavs[0] if len(new_wavs) == 1 else None
+
+def _denoise(ffmpeg: str, raw: Path, clean: Path, denoise: bool) -> str:
+    """Write denoised audio to clean.wav and return the denoiser label used.
+
+    Preference order: DeepFilterNet (neural) > ffmpeg afftdn (fallback) > passthrough.
+    DeepFilterNet is rejected when its output is >24 dB quieter (LUFS) than the raw
+    input — that indicates it silenced a non-speech signal. Real voice changes by only
+    a few dB through the model; pure noise/tones get crushed by 24+ dB."""
+    if not denoise:
+        run([ffmpeg, "-y", "-i", str(raw), "-af", "anull", "-c:a", "pcm_s16le", str(clean)])
+        return "none (denoise disabled)"
+    df = find_deepfilter()
+    if df:
+        try:
+            produced = _run_deepfilter(df, raw, clean.parent)
+            if produced is not None:
+                raw_lufs = measure_lufs(raw)
+                df_lufs = measure_lufs(produced)
+                if raw_lufs is not None and df_lufs is not None and df_lufs < raw_lufs - 24:
+                    df = None  # non-speech signal silenced — fall back to afftdn
+                else:
+                    produced.replace(clean)
+                    return "DeepFilterNet (neural)"
+            else:
+                df = None
+        except RuntimeError:
+            df = None
+    # afftdn fallback: used when DeepFilterNet is absent, crashed, or failed sanity check.
+    run([ffmpeg, "-y", "-i", str(raw), "-af", "afftdn=nr=12:nf=-25",
+         "-c:a", "pcm_s16le", str(clean)])
+    return "ffmpeg afftdn (fallback)"
+
+def _loudnorm(ffmpeg: str, clean: Path, mastered: Path, target: float) -> None:
+    """Apply EQ + two-pass loudnorm to clean.wav, writing result to mastered.wav.
+
+    Two-pass approach: measure integrated loudness in pass 1, then apply with
+    linear=true in pass 2 for accuracy on short or quiet files. Falls back to
+    single-pass if pass 1 produces an unmeasurable (-inf) result.
+    Regex requires 'input_i' key to match only the loudnorm summary JSON block."""
+    r1 = subprocess.run(
+        [ffmpeg, "-y", "-i", str(clean), "-af",
+         f"{EQ_CHAIN},loudnorm=I={target}:TP=-1.5:LRA=11:print_format=json",
+         "-f", "null", "-"],
+        capture_output=True, text=True)
+    m1 = re.search(r'\{[^{}]*"input_i"[^{}]*\}', r1.stderr, re.S)
+    measured = json.loads(m1.group()) if m1 else {}
+    # Guard: input_i="-inf" means the signal was silent; linear mode requires a valid value.
+    use_twopass = measured and measured.get("input_i", "-inf") != "-inf"
+    if use_twopass:
+        lnorm2 = (f"loudnorm=I={target}:TP=-1.5:LRA=11:linear=true"
+                  f":measured_I={measured['input_i']}:measured_TP={measured['input_tp']}"
+                  f":measured_LRA={measured['input_lra']}:measured_thresh={measured['input_thresh']}")
+    else:
+        lnorm2 = f"loudnorm=I={target}:TP=-1.5:LRA=11"
+    run([ffmpeg, "-y", "-i", str(clean), "-af", f"{EQ_CHAIN},{lnorm2}",
+         "-ar", "48000", "-c:a", "pcm_s16le", str(mastered)])
+
+def master(
+    input_path: Path, output: Path | None, target: float, denoise: bool
+) -> tuple[Path, str]:
+    """Master one file. Returns (output_path, denoiser_label_actually_used).
+
+    Video keeps its image via stream copy; only the audio track is replaced.
+    The returned denoiser label reflects what actually ran — not what was available
+    on PATH — so callers get an honest report even when fallback occurred."""
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         raise RuntimeError("ffmpeg not found. See `master_audio.py --check`.")
-    ffprobe = find_ffprobe()
     if not input_path.exists():
         raise FileNotFoundError(f"input not found: {input_path}")
-
+    ffprobe = find_ffprobe()
     video_mode = is_video(input_path, ffprobe)
     if output is None:
         suffix = ".mp4" if video_mode else input_path.suffix
         output = input_path.with_name(f"{input_path.stem}_master{suffix}")
-
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
-        # 1) Extract audio to 48kHz WAV (preserve channels).
         raw = tmp / "raw.wav"
         run([ffmpeg, "-y", "-i", str(input_path), "-vn", "-ar", "48000",
              "-c:a", "pcm_s16le", str(raw)])
-
-        # 2) Denoise: neural (DeepFilterNet) if available & requested, else ffmpeg afftdn.
-        # If DeepFilterNet output is >30dB quieter than raw (e.g. non-speech signal silenced),
-        # discard it and fall back to afftdn so the pipeline always produces usable audio.
         clean = tmp / "clean.wav"
-        df = find_deepfilter() if denoise else None
-        if df:
-            try:
-                run([df, str(raw), "--output-dir", str(tmp)])
-                produced = next(tmp.glob("*DeepFilterNet*.wav"), None)
-                if produced:
-                    # Sanity check: DeepFilterNet shouldn't silence the signal.
-                    r_raw = subprocess.run(
-                        [ffmpeg, "-i", str(raw), "-af", "volumedetect", "-f", "null", "-"],
-                        capture_output=True, text=True)
-                    r_df = subprocess.run(
-                        [ffmpeg, "-i", str(produced), "-af", "volumedetect", "-f", "null", "-"],
-                        capture_output=True, text=True)
-                    def _peak(stderr: str) -> float:
-                        for line in stderr.splitlines():
-                            if "max_volume" in line:
-                                try:
-                                    return float(line.split(":")[1].strip().split()[0])
-                                except (IndexError, ValueError):
-                                    pass
-                        return -120.0
-                    raw_peak = _peak(r_raw.stderr)
-                    df_peak = _peak(r_df.stderr)
-                    if df_peak < raw_peak - 10:
-                        df = None  # DeepFilterNet silenced signal; use afftdn fallback
-                    else:
-                        produced.replace(clean)
-                else:
-                    df = None
-            except RuntimeError:
-                df = None  # fall through to ffmpeg fallback
-        if not df:
-            af = "afftdn=nr=12:nf=-25" if denoise else "anull"
-            run([ffmpeg, "-y", "-i", str(raw), "-af", af,
-                 "-c:a", "pcm_s16le", str(clean)])
-
-        # 3) EQ presence + loudness -> mastered audio track (two-pass loudnorm).
-        # Pass 1: measure integrated loudness after EQ (single-pass loudnorm undershoots
-        # on short/quiet files; two-pass with linear=true is accurate for all durations).
-        # Note: deesser internally upsamples; -ar 48000 resamples back.
-        r1 = subprocess.run(
-            [ffmpeg, "-y", "-i", str(clean), "-af",
-             f"{EQ_CHAIN},loudnorm=I={target}:TP=-1.5:LRA=11:print_format=json",
-             "-f", "null", "-"],
-            capture_output=True, text=True)
-        m1 = re.search(r"\{[^{}]+\}", r1.stderr, re.S)
-        measured = json.loads(m1.group()) if m1 else {}
-        # Pass 2: apply EQ + linear loudnorm using measured values.
-        # Guard: measured_I=-inf is out of range for loudnorm; fall back to single-pass.
-        use_twopass = measured and measured.get("input_i", "-inf") not in ("-inf", "inf")
+        denoiser_used = _denoise(ffmpeg, raw, clean, denoise)
         mastered_audio = tmp / "mastered.wav"
-        if use_twopass:
-            lnorm2 = (f"loudnorm=I={target}:TP=-1.5:LRA=11:linear=true"
-                      f":measured_I={measured['input_i']}:measured_TP={measured['input_tp']}"
-                      f":measured_LRA={measured['input_lra']}:measured_thresh={measured['input_thresh']}")
-        else:
-            lnorm2 = f"loudnorm=I={target}:TP=-1.5:LRA=11"
-        af = f"{EQ_CHAIN},{lnorm2}"
-        run([ffmpeg, "-y", "-i", str(clean), "-af", af,
-             "-ar", "48000", "-c:a", "pcm_s16le", str(mastered_audio)])
-
-        # 4) Emit output.
+        _loudnorm(ffmpeg, clean, mastered_audio, target)
         if video_mode:
             run([ffmpeg, "-y", "-i", str(input_path), "-i", str(mastered_audio),
                  "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
                  "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(output)])
         else:
             run([ffmpeg, "-y", "-i", str(mastered_audio), str(output)])
-    return output
-
+    return output, denoiser_used
 
 def main():
     ap = argparse.ArgumentParser(description="TapeMaster — local podcast-grade audio mastering.")
@@ -208,27 +203,22 @@ def main():
     ap.add_argument("--output", default=None,
                     help="Output path (default: <name>_master.<ext> next to the input)")
     args = ap.parse_args()
-
     if args.check:
         print(json.dumps(doctor(), indent=2))
         return
     if not args.input:
         ap.error("input file required (or use --check)")
-
-    out = master(
+    out, denoiser = master(
         Path(args.input).expanduser().resolve(),
         Path(args.output).expanduser().resolve() if args.output else None,
         args.target,
         not args.no_denoise,
     )
     lufs = measure_lufs(out)
-    used_neural = find_deepfilter() is not None and not args.no_denoise
-    denoiser = "DeepFilterNet (neural)" if used_neural else "ffmpeg afftdn (fallback)"
     print(f"Mastered -> {out}")
     print(f"Denoiser: {denoiser}")
     print(f"Loudness: {lufs} LUFS (target {args.target})" if lufs is not None
           else "Loudness: (could not measure)")
-
 
 if __name__ == "__main__":
     main()
